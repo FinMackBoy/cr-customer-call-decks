@@ -1,0 +1,7 @@
+{
+  "name": "cr-customer-call-decks",
+  "displayName": "C&R Customer Call Decks",
+  "version": "0.4.0",
+  "description": "Builds the per-carrier customer service decks (7S_CS_Shop_Carrier_v9, pptx + pdf) for a new shop from its Confluence integration page, files them in Parcel Help Desk and lists the links.",
+  "author": {"name": "Seven Senders Claims & Resolution"}
+}
