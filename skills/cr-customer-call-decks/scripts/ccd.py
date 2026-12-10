@@ -35,6 +35,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REF = HERE.parent / "references"
 STAGING_ROOT = Path.home() / "Downloads" / "CR Customer Call Decks"
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
 EMU_IN = 914400
 
 try:  # python-pptx is only needed for build/check; doctor reports when it is missing
@@ -67,16 +69,109 @@ def drive_root() -> Path | None:
     env = os.environ.get("CCD_PARCEL_HELP_DESK")
     if env:
         return Path(env)
-    for g in sorted(glob.glob(str(Path.home() / "Library/CloudStorage/GoogleDrive-*"))):
+    for base in drive_bases():
         for cand in ("My Drive/Parcel Help Desk", "Meine Ablage/Parcel Help Desk"):
-            p = Path(g) / cand
-            if p.is_dir():
-                return p
+            p = Path(base) / cand
+            try:
+                if p.is_dir():
+                    return p
+            except OSError:  # e.g. an empty card reader on Windows
+                continue
     return None
 
 
+def drive_bases() -> list[str]:
+    """Where Google Drive for desktop puts 'My Drive': a CloudStorage folder on macOS, a drive letter
+    (G: by default) or a folder in the user profile on Windows."""
+    if IS_WIN:
+        letters = [f"{c}:\\" for c in "GHIJKLMNOPQRSTUVWXYZDEF"]
+        return letters + [str(Path.home()), str(Path.home() / "Google Drive")]
+    return sorted(glob.glob(str(Path.home() / "Library/CloudStorage/GoogleDrive-*")))
+
+
+# ---------------------------------------------------------------- platform: rendering and PowerPoint
+PS_PPT = r"""
+$ErrorActionPreference = 'Stop'
+$running = [bool](Get-Process POWERPNT -ErrorAction SilentlyContinue)
+$app = New-Object -ComObject PowerPoint.Application
+try {
+  %s
+} finally {
+  if (-not $running) { $app.Quit() }
+}
+"""
+PS_OPEN = r"""$p = $app.Presentations.Open($env:CCD_IN, -1, 0, 0)
+  try { %s } finally { $p.Close() }"""
+PS_BODY = {
+    # one slide to PNG (PowerPoint's own rendering)
+    "slide": PS_OPEN % "$p.Slides.Item(1).Export($env:CCD_OUT, 'PNG', [int]$env:CCD_W, [int]$env:CCD_H)",
+    # whole deck to PDF (ppSaveAsPDF = 32)
+    "pdf": PS_OPEN % "$p.SaveAs($env:CCD_OUT, 32)",
+    # a vector logo (SVG/EMF) placed on a slide the size of the picture, exported as PNG
+    "logo": r"""$p = $app.Presentations.Add(0)
+  try {
+    $s = $p.Slides.Add(1, 12)
+    $pic = $s.Shapes.AddPicture($env:CCD_IN, 0, -1, 0, 0)
+    $w = $pic.Width; $h = $pic.Height
+    $p.PageSetup.SlideWidth = $w; $p.PageSetup.SlideHeight = $h
+    $pic.LockAspectRatio = 0; $pic.Left = 0; $pic.Top = 0; $pic.Width = $w; $pic.Height = $h
+    $s.Export($env:CCD_OUT, 'PNG', [int]$env:CCD_W, [int]([int]$env:CCD_W * $h / $w))
+  } finally { $p.Close() }""",
+}
+
+
+def powerpoint_ps(kind: str, src: Path, out: Path, width: int = 0, height: int = 0,
+                  timeout: int = 120) -> subprocess.CompletedProcess:
+    """Windows: drive PowerPoint through COM from PowerShell. Paths go in environment variables, so
+    no quoting problems with spaces or umlauts. Leaves PowerPoint open if the user already had it open."""
+    env = dict(os.environ, CCD_IN=str(src), CCD_OUT=str(out), CCD_W=str(width), CCD_H=str(height))
+    return subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                           "-Command", PS_PPT % PS_BODY[kind]],
+                          capture_output=True, text=True, timeout=timeout, env=env)
+
+
+def pdf_page_png(pdf: Path, out_png: Path, width: int = 900, page: int = 0) -> Path | None:
+    """Render one PDF page to PNG: pypdfium2 on any system, Quick Look as the macOS fallback."""
+    try:
+        import pypdfium2 as pdfium
+        doc = pdfium.PdfDocument(str(pdf))
+        pg = doc[page]
+        pg.render(scale=width / pg.get_width()).to_pil().save(out_png)
+        doc.close()
+        return out_png
+    except ImportError:
+        pass
+    except Exception:
+        return None
+    if IS_MAC and page == 0:
+        subprocess.run(["qlmanage", "-t", "-s", str(width), "-o", str(out_png.parent), str(pdf)],
+                       capture_output=True, timeout=60)
+        made = out_png.parent / (pdf.name + ".png")
+        if made.exists():
+            made.replace(out_png)
+            return out_png
+    return None
+
+
+def powerpoint_installed() -> bool:
+    if IS_MAC:
+        return Path("/Applications/Microsoft PowerPoint.app").exists()
+    if IS_WIN:
+        try:
+            import winreg
+            winreg.CloseKey(winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                           r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\POWERPNT.EXE"))
+            return True
+        except OSError:
+            pass
+        roots = [os.environ.get(k, "") for k in ("ProgramFiles", "ProgramFiles(x86)")]
+        return any(glob.glob(os.path.join(r, "Microsoft Office", "**", "POWERPNT.EXE"), recursive=True)
+                   for r in roots if r)
+    return False
+
+
 def load_spec(path: str) -> dict:
-    spec = json.loads(Path(path).read_text())
+    spec = json.loads(Path(path).read_text(encoding="utf-8"))
     for k in ("shop", "bundle", "carriers"):
         if not spec.get(k):
             die(f"spec is missing '{k}'")
@@ -128,7 +223,7 @@ class Plan:
 
 
 def carrier_table() -> list[dict]:
-    return json.loads((REF / "carriers.json").read_text())["carriers"]
+    return json.loads((REF / "carriers.json").read_text(encoding="utf-8"))["carriers"]
 
 
 def resolve_folder(root: Path, carrier: str, country: str) -> tuple[str | None, str | None]:
@@ -432,6 +527,29 @@ def boxes(slide):
     return out
 
 
+def render_vector_logo(src: Path, work: Path) -> Path:
+    """Turn a vector logo into a PNG: PDF/AI pages with pypdfium2, SVG/EMF with PowerPoint (Windows)
+    or Quick Look (macOS)."""
+    out = work / "logo_vector"
+    out.mkdir(exist_ok=True)
+    png = out / (src.stem + ".png")
+    if src.suffix.lower() in (".pdf", ".ai") and pdf_page_png(src, png, 1600):
+        return png
+    if IS_WIN and src.suffix.lower() in (".svg", ".emf"):
+        try:
+            powerpoint_ps("logo", src, png, 1600, timeout=120)
+        except subprocess.TimeoutExpired:
+            pass
+    elif IS_MAC:
+        subprocess.run(["qlmanage", "-t", "-s", "1600", "-o", str(out), str(src)], capture_output=True, timeout=60)
+        made = out / (src.name + ".png")
+        if made.exists():
+            made.replace(png)
+    if not png.exists():
+        raise RuntimeError(f"could not render {src.name}; ask the user for a PNG of the logo")
+    return png
+
+
 def prepare_logo(logo: str, work: Path, greyscale: bool = False):
     """Load any common logo file into a tight, transparent PNG. Returns (PIL image, warnings)."""
     from PIL import Image
@@ -439,16 +557,9 @@ def prepare_logo(logo: str, work: Path, greyscale: bool = False):
     src = Path(logo)
     if not src.is_file():
         raise RuntimeError(f"logo file not found: {logo}")
-    if src.suffix.lower() in (".svg", ".pdf", ".eps", ".ai"):
-        # macOS Quick Look renders vector logos to PNG; no extra software needed
-        out = work / "logo_vector"
-        out.mkdir(exist_ok=True)
-        subprocess.run(["qlmanage", "-t", "-s", "1600", "-o", str(out), str(src)], capture_output=True, timeout=60)
-        pngs = list(out.glob("*.png"))
-        if not pngs:
-            raise RuntimeError(f"could not render {src.name}; ask the user for a PNG of the logo")
-        src = pngs[0]
-        warn.append("vector logo rendered with Quick Look; check its edges in the preview")
+    if src.suffix.lower() in (".svg", ".pdf", ".eps", ".ai", ".emf"):
+        src = render_vector_logo(src, work)
+        warn.append("vector logo rendered to PNG; check its edges in the preview")
     try:
         im = Image.open(src)
         im.load()
@@ -661,7 +772,7 @@ def run_checks(pptx_path: Path, meta: dict, spec: dict) -> list[dict]:
 
 # ---------------------------------------------------------------- previews
 def preview(pptx: Path, slide_no: int, out_png: Path, size: int = 900) -> Path | None:
-    """Quick Look render of one slide (macOS). Builds a one-slide copy first."""
+    """Render one slide to PNG (Quick Look on macOS, PowerPoint on Windows). Builds a one-slide copy first."""
     one = out_png.with_suffix(".pptx")
     prs = Presentation(str(pptx))
     lst = prs.slides._sldIdLst
@@ -671,9 +782,16 @@ def preview(pptx: Path, slide_no: int, out_png: Path, size: int = 900) -> Path |
     for s in prs.slides:
         set_hidden(s, False)
     prs.save(str(one))
-    subprocess.run(["qlmanage", "-t", "-s", str(size), "-o", str(out_png.parent), str(one)],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
     made = out_png.parent / (one.name + ".png")
+    if IS_WIN:
+        h = round(size * prs.slide_height / prs.slide_width)
+        try:
+            powerpoint_ps("slide", one, made, size, h, timeout=120)
+        except subprocess.TimeoutExpired:
+            pass
+    elif IS_MAC:
+        subprocess.run(["qlmanage", "-t", "-s", str(size), "-o", str(out_png.parent), str(one)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
     one.unlink(missing_ok=True)
     if made.exists():
         made.replace(out_png)
@@ -684,12 +802,21 @@ def preview(pptx: Path, slide_no: int, out_png: Path, size: int = 900) -> Path |
 # ---------------------------------------------------------------- commands
 def cmd_doctor(args):
     rows = []
+    rows.append(("system", IS_MAC or IS_WIN, "macOS" if IS_MAC else "Windows" if IS_WIN else "only macOS and Windows"))
     rows.append(("python-pptx + Pillow", Presentation is not None, "run scripts/setup.sh" if Presentation is None else ""))
+    try:
+        import pypdfium2  # noqa: F401
+        pdfium = True
+    except ImportError:
+        pdfium = False
+    rows.append(("pypdfium2 for PDF previews", pdfium or IS_MAC, "run scripts/setup.sh" if not pdfium else ""))
     root = drive_root()
     rows.append(("Parcel Help Desk in Google Drive for desktop", bool(root), str(root) if root else "see references/setup.md"))
-    ppt = Path("/Applications/Microsoft PowerPoint.app").exists()
-    rows.append(("Microsoft PowerPoint installed", ppt, ""))
-    rows.append(("Quick Look (qlmanage) for previews", shutil.which("qlmanage") is not None, ""))
+    rows.append(("Microsoft PowerPoint installed", powerpoint_installed(), ""))
+    if IS_MAC:
+        rows.append(("Quick Look (qlmanage) for previews", shutil.which("qlmanage") is not None, ""))
+    if IS_WIN:
+        rows.append(("PowerShell for previews and PDF export", shutil.which("powershell") is not None, ""))
     STAGING_ROOT.mkdir(parents=True, exist_ok=True)
     rows.append(("staging folder", True, str(STAGING_ROOT)))
     for name, good, note in rows:
@@ -700,7 +827,7 @@ def cmd_doctor(args):
 def cmd_plan(args):
     spec = load_spec(args.spec)
     plans = make_plan(spec)
-    (staging(spec) / "plan.json").write_text(json.dumps([asdict(p) for p in plans], indent=1))
+    (staging(spec) / "plan.json").write_text(encoding="utf-8", data=json.dumps([asdict(p) for p in plans], indent=1))
     for p in plans:
         if p.problem:
             print(f"- {p.carrier}: PROBLEM: {p.problem}")
@@ -752,7 +879,7 @@ def cmd_build(args):
                 png = preview(out, n, work / f"preview_slide{n}.png")
                 if png:
                     meta["previews"].append(str(png))
-        (work / "report.json").write_text(json.dumps(meta, indent=1, default=str))
+        (work / "report.json").write_text(encoding="utf-8", data=json.dumps(meta, indent=1, default=str))
         bad = [c for c in meta["checks"] if not c["ok"]]
         report.append({"carrier": p.carrier, "pptx": str(out), "failed_checks": bad,
                        "renamed": len(meta["renamed"]), "previews": meta["previews"]})
@@ -767,7 +894,7 @@ def cmd_build(args):
         for r in meta["renamed"][:4]:
             print(f"    {r['where']}: {r['before'][:60]!r} -> {r['after'][:60]!r}")
         print(f"    previews: {' '.join(meta['previews'])}")
-    (st / "build.json").write_text(json.dumps(report, indent=1, default=str))
+    (st / "build.json").write_text(encoding="utf-8", data=json.dumps(report, indent=1, default=str))
     sys.exit(0 if all(not r.get("problem") and not r.get("failed_checks") for r in report) else 1)
 
 
@@ -788,7 +915,7 @@ end run
 
 
 def pdf_pages(pdf: Path) -> int:
-    """Page count: the /Count of the page tree, else plain /Type /Page objects, else Spotlight."""
+    """Page count: the /Count of the page tree, else plain /Type /Page objects, else pypdf, else Spotlight."""
     data = pdf.read_bytes()
     counts = [int(x) for x in re.findall(rb"/Type\s*/Pages\b[^>]*?/Count\s+(\d+)", data)]
     counts += [int(x) for x in re.findall(rb"/Count\s+(\d+)[^>]*?/Type\s*/Pages\b", data)]
@@ -797,8 +924,15 @@ def pdf_pages(pdf: Path) -> int:
     n = len(re.findall(rb"/Type\s*/Page(?![s\w])", data))
     if n:
         return n
-    r = subprocess.run(["mdls", "-raw", "-name", "kMDItemNumberOfPages", str(pdf)], capture_output=True, text=True)
-    return int(r.stdout) if r.stdout.strip().isdigit() else -1
+    try:
+        from pypdf import PdfReader
+        return len(PdfReader(str(pdf)).pages)
+    except Exception:
+        pass
+    if IS_MAC:
+        r = subprocess.run(["mdls", "-raw", "-name", "kMDItemNumberOfPages", str(pdf)], capture_output=True, text=True)
+        return int(r.stdout) if r.stdout.strip().isdigit() else -1
+    return -1
 
 
 def built(spec: dict) -> list[tuple[Path, Path]]:
@@ -814,7 +948,7 @@ def pdf_previews(pdf: Path, pptx: Path, d: Path) -> list:
         from pypdf import PdfReader, PdfWriter
     except ImportError:
         return []
-    meta = json.loads((d / "report.json").read_text()) if (d / "report.json").exists() else {}
+    meta = json.loads((d / "report.json").read_text(encoding="utf-8")) if (d / "report.json").exists() else {}
     slides = [1, meta.get("bundle", {}).get("slide"), meta.get("layers", {}).get("slide")]
     prs = Presentation(str(pptx))
     vis = [i for i, s in enumerate(prs.slides, 1) if not is_hidden(s)]
@@ -829,15 +963,20 @@ def pdf_previews(pdf: Path, pptx: Path, d: Path) -> list:
         one = d / f"_page{n}.pdf"
         with open(one, "wb") as fh:
             w.write(fh)
-        subprocess.run(["qlmanage", "-t", "-s", "900", "-o", str(d), str(one)], capture_output=True, timeout=60)
-        png = d / f"{one.name}.png"
+        dest = pdf_page_png(one, d / f"pdf_slide{n}.png", 900)
         one.unlink(missing_ok=True)
-        if png.exists():
-            dest = d / f"pdf_slide{n}.png"
-            png.replace(dest)
+        if dest:
             out.append(dest)
     return out
 
+
+PDF_STEPS_WIN = """In PowerPoint, for each open deck (about 30 seconds each):
+  1. File > Export > Create PDF/XPS Document > Create PDF/XPS.
+  2. Leave the name and the folder as PowerPoint suggests (the deck's own folder), type PDF,
+     "Standard (publishing online and printing)". Under Options, leave "Include hidden slides" unticked.
+  3. Click Publish, then close the deck (no need to save it).
+Hidden slides are left out; a deck of ~75 slides gives a PDF of ~35-41 pages.
+Then tell Claude "PDFs done"."""
 
 PDF_STEPS = """In PowerPoint, for each open deck (about 30 seconds each):
   1. File > Export...
@@ -856,12 +995,15 @@ def cmd_open(args):
         print("Every deck already has a PDF. Run `pdfs` to check them (or `open --all` to redo).")
         return
     for d, pptx in todo:
-        subprocess.run(["open", "-a", "Microsoft PowerPoint", str(pptx)], check=False)
+        if IS_WIN:
+            os.startfile(str(pptx))  # noqa: the .pptx opens in PowerPoint
+        else:
+            subprocess.run(["open", "-a", "Microsoft PowerPoint", str(pptx)], check=False)
     print(f"Opened {len(todo)} deck(s) in PowerPoint:")
     for d, _ in todo:
         print(f"  - {d.name}")
     print()
-    print(PDF_STEPS)
+    print(PDF_STEPS_WIN if IS_WIN else PDF_STEPS)
 
 
 def tidy_pdf(d: Path) -> tuple[Path | None, str | None]:
@@ -936,7 +1078,8 @@ def strip_hidden(src: Path, dst: Path) -> int:
 def cmd_export(args):
     spec = load_spec(args.spec)
     script = STAGING_ROOT / ".export_pdf.applescript"
-    script.write_text(EXPORT_AS)
+    if IS_MAC:
+        script.write_text(encoding="utf-8", data=EXPORT_AS)
     ok_all = True
     for d, pptx in built(spec):
         if args.only and not any(norm(x) in norm(d.name) for x in args.only):
@@ -947,20 +1090,25 @@ def cmd_export(args):
         clean = d / f"_export_{d.name}.pptx"
         strip_hidden(pptx, clean)
         try:
-            r = subprocess.run(["osascript", str(script), str(clean), str(pdf)], capture_output=True, text=True,
-                               timeout=args.timeout)
+            if IS_WIN:
+                r = powerpoint_ps("pdf", clean, pdf, timeout=args.timeout)
+            else:
+                r = subprocess.run(["osascript", str(script), str(clean), str(pdf)], capture_output=True, text=True,
+                                   timeout=args.timeout)
         except subprocess.TimeoutExpired:
-            print(f"- {d.name}: PowerPoint did not answer in {args.timeout}s. It is most likely waiting on a dialog "
-                  f"('Grant File Access' for '{STAGING_ROOT}', or 'Allow' for automation). Ask the user to answer it "
-                  f"in PowerPoint, then run export again. Stopped here.")
+            wait_on = ("a dialog (e.g. sign-in or a repair prompt)" if IS_WIN else
+                       f"a dialog ('Grant File Access' for '{STAGING_ROOT}', or 'Allow' for automation)")
+            print(f"- {d.name}: PowerPoint did not answer in {args.timeout}s. It is most likely waiting on {wait_on}. "
+                  f"Ask the user to answer it in PowerPoint, then run export again. Stopped here.")
             sys.exit(1)
         finally:
             clean.unlink(missing_ok=True)
         visible = sum(1 for s in Presentation(str(pptx)).slides if not is_hidden(s))
         if not pdf.exists():
             ok_all = False
-            print(f"- {d.name}: PDF NOT CREATED. {r.stderr.strip()[:200]}  If PowerPoint shows 'Grant File Access', "
-                  f"grant the folder '{STAGING_ROOT}' and run export again.")
+            hint = ("" if IS_WIN else f"  If PowerPoint shows 'Grant File Access', grant the folder '{STAGING_ROOT}' "
+                    f"and run export again.")
+            print(f"- {d.name}: PDF NOT CREATED. {r.stderr.strip()[:200]}{hint}")
             continue
         pages = pdf_pages(pdf)
         mb = pdf.stat().st_size / 1e6
@@ -979,7 +1127,10 @@ def cmd_export(args):
 
 
 def drive_id(path: Path) -> str | None:
-    """Google Drive for desktop keeps each synced item's Drive id in an extended attribute."""
+    """Google Drive for desktop keeps each synced item's Drive id in an extended attribute (macOS only;
+    on Windows the ids come from the Google Drive connector, see `links --ids`)."""
+    if not IS_MAC:
+        return None
     try:
         r = subprocess.run(["xattr", "-p", "com.google.drivefs.item-id#S", str(path)],
                            capture_output=True, text=True, timeout=10)
@@ -990,25 +1141,44 @@ def drive_id(path: Path) -> str | None:
     return v if r.returncode == 0 and re.fullmatch(r"[A-Za-z0-9_-]{25,}", v) and not v.startswith("local") else None
 
 
+def valid_id(v) -> str | None:
+    v = str(v or "").strip()
+    return v if re.fullmatch(r"[A-Za-z0-9_-]{25,}", v) else None
+
+
+def missing_ids(rows: list[dict]) -> list[str]:
+    """Folders and files that have no Drive id yet, as '<carrier folder>/<shop folder>[/<file>]'."""
+    out = []
+    for r in rows:
+        if r.get("folder") and not r["folder"]["url"]:
+            out.append(r["folder"]["name"])
+        out += [f["key"] for f in r.get("files", []) if not f["url"] and f.get("key")]
+    return out
+
+
 def file_link(i): return f"https://drive.google.com/file/d/{i}/view"
 def folder_link(i): return f"https://drive.google.com/drive/folders/{i}"
 
 
-def collect_links(spec: dict) -> list[dict]:
-    """One row per carrier on the page, in page order: pptx + pdf in the shop folder, with Drive links."""
+def collect_links(spec: dict, ids: dict | None = None) -> list[dict]:
+    """One row per carrier on the page, in page order: pptx + pdf in the shop folder, with Drive links.
+    `ids` maps '<carrier folder>/<shop folder>[/<file>]' to a Drive id (from the Google Drive connector);
+    it is used where Drive for desktop can't tell the id (Windows)."""
+    ids = ids or {}
     plans = make_plan(spec)
     rows = []
     for p in plans:
         row = {"carrier": p.carrier, "country": p.country, "problem": p.problem, "files": [], "folder": None}
         if not p.problem and p.target_dir and Path(p.target_dir).is_dir():
             tdir = Path(p.target_dir)
-            fid = drive_id(tdir)
-            row["folder"] = {"name": f"{p.folder}/{tdir.name}", "url": folder_link(fid) if fid else None}
+            key = f"{p.folder}/{tdir.name}"
+            fid = drive_id(tdir) or valid_id(ids.get(key))
+            row["folder"] = {"name": key, "url": folder_link(fid) if fid else None}
             for f in sorted(tdir.iterdir()):
                 if f.suffix.lower() in (".pptx", ".pdf") and not f.name.startswith("."):
-                    i = drive_id(f)
+                    i = drive_id(f) or valid_id(ids.get(f"{key}/{f.name}"))
                     row["files"].append({"name": f.name, "kind": "PDF" if f.suffix.lower() == ".pdf" else "PPT",
-                                         "url": file_link(i) if i else None})
+                                         "key": f"{key}/{f.name}", "url": file_link(i) if i else None})
         elif not p.problem:
             row["problem"] = "not published yet"
         rows.append(row)
@@ -1059,11 +1229,23 @@ th{{background:#eef6f9}}a{{color:#0067a5}}.muted{{color:#6b7f8a}}</style></head>
 
 def cmd_links(args):
     spec = load_spec(args.spec)
-    rows = collect_links(spec)
-    md, page, pending = render_links(spec, rows)
+    ids = json.loads(Path(args.ids).read_text(encoding="utf-8")) if args.ids else {}
+    rows = collect_links(spec, ids)
     out = staging(spec)
-    (out / "links.md").write_text(f"# Customer call decks: {spec['shop']}\n\n{md}\n")
-    (out / "links.html").write_text(page)
+    need = missing_ids(rows)
+    if need and not IS_MAC:
+        (out / "drive_ids.json").write_text(encoding="utf-8", data=json.dumps({k: ids.get(k, "") for k in need},
+                                                                             indent=1, ensure_ascii=False))
+        print("Drive ids needed (Windows: Drive for desktop doesn't show them). Look up each one with the "
+              "Google Drive connector (exact name, inside 'Parcel Help Desk/<carrier folder>/<shop folder>'), "
+              f"fill them into {out / 'drive_ids.json'} and run: links --spec <spec> --ids {out / 'drive_ids.json'}")
+        for k in need:
+            print(f"  - {k}")
+        print("A file the connector can't find yet is still uploading: wait a minute and look again.")
+        sys.exit(4)
+    md, page, pending = render_links(spec, rows)
+    (out / "links.md").write_text(encoding="utf-8", data=f"# Customer call decks: {spec['shop']}\n\n{md}\n")
+    (out / "links.html").write_text(encoding="utf-8", data=page)
     print(md)
     print(f"\nsaved: {out / 'links.md'}  and  {out / 'links.html'}")
     if pending:
@@ -1074,7 +1256,7 @@ def cmd_links(args):
 def cmd_check(args):
     spec = load_spec(args.spec)
     for d, pptx in built(spec):
-        meta = json.loads((d / "report.json").read_text())
+        meta = json.loads((d / "report.json").read_text(encoding="utf-8"))
         res = run_checks(pptx, meta, spec)
         bad = [c for c in res if not c["ok"]]
         print(f"- {pptx.name}: {'OK' if not bad else 'FAILED'}")
@@ -1094,7 +1276,7 @@ def cmd_publish(args):
             print(f"- {d.name}: no matching plan entry, skipped")
             rc = 1
             continue
-        meta = json.loads((d / "report.json").read_text())
+        meta = json.loads((d / "report.json").read_text(encoding="utf-8"))
         bad = [c for c in run_checks(pptx, meta, spec) if not c["ok"]]
         if bad and not args.force:
             print(f"- {d.name}: NOT PUBLISHED, checks failed: {[c['check'] for c in bad]}")
@@ -1128,6 +1310,11 @@ def cmd_publish(args):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252; names have umlauts
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("doctor")
@@ -1139,6 +1326,8 @@ def main():
             sp.add_argument("--all", action="store_true", help="also decks that already have a PDF")
         if name == "build":
             sp.add_argument("--no-preview", action="store_true")
+        if name == "links":
+            sp.add_argument("--ids", help="JSON of Drive ids from the Google Drive connector (Windows)")
         if name == "export":
             sp.add_argument("--timeout", type=int, default=900)
         if name == "publish":

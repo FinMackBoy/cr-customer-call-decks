@@ -14,7 +14,7 @@ Paste the integration page link and say "make the customer call decks". Claude:
 
 ## Setup (once, about 5 minutes)
 
-See `skills/cr-customer-call-decks/references/setup.md`: Google Drive for desktop with a *Parcel Help Desk* shortcut in My Drive, Microsoft PowerPoint, the Atlassian and Google Drive connectors. Mac only.
+See `skills/cr-customer-call-decks/references/setup.md`: Google Drive for desktop with a *Parcel Help Desk* shortcut in My Drive, Microsoft PowerPoint, the Atlassian and Google Drive connectors. Mac and Windows (Windows also needs Python 3.9+).
 
 ## Maintain
 

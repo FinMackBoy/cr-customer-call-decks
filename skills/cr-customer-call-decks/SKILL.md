@@ -7,11 +7,11 @@ description: C&R Customer Call Decks - build the per-carrier customer service de
 
 These decks are shown to new clients, so a wrong shop name, logo or bundle is a visible mistake. The work is split so that a tested script (`scripts/ccd.py`) does every file and slide change the same way each time, and you do what needs judgement: read the Confluence page, look at the previews and talk to the user. Don't open slide XML yourself; the script's report says what changed.
 
-`PY=~/.cache/cr-customer-call-decks/venv/bin/python`, `CCD=<this skill's folder>/scripts/ccd.py`.
+`PY=~/.cache/cr-customer-call-decks/venv/bin/python` on macOS, `PY=~/.cache/cr-customer-call-decks/venv/Scripts/python.exe` on Windows (Git Bash); `CCD=<this skill's folder>/scripts/ccd.py`. Everything below works the same on both; where they differ it says so.
 
 ## 0. Setup check (every run, takes a second)
 
-Run `$PY $CCD doctor`. If python is missing, run `bash <skill>/scripts/setup.sh` first. If anything else says MISSING, walk the user through `references/setup.md` and stop until it passes.
+Run `$PY $CCD doctor`. If python is missing, run `bash <skill>/scripts/setup.sh` first (on Windows without Git Bash: `powershell -ExecutionPolicy Bypass -File <skill>/scripts/setup.ps1`). If anything else says MISSING, walk the user through `references/setup.md` and stop until it passes.
 
 ## 1. Read the integration page and write the spec
 
@@ -62,7 +62,7 @@ Also scan the replacement list in the report: a short or common old shop name (e
 
 The user exports the PDFs by hand: PowerPoint's File › Export makes PDFs of about 2–3 MB, while the scripted export can only make print-size ones (about 14 MB). Review and export happen in one go, while the decks are open anyway.
 
-Run `$PY $CCD open --spec <spec>`. It opens every built deck that has no PDF yet in PowerPoint and prints the steps. Pass those steps on as they are, plus the staging folder (`~/Downloads/CR Customer Call Decks/<shop>/`):
+Run `$PY $CCD open --spec <spec>`. It opens every built deck that has no PDF yet in PowerPoint and prints the steps (the menu path differs: Mac File › Export › PDF, Windows File › Export › Create PDF/XPS). Pass those steps on as they are, plus the staging folder (`~/Downloads/CR Customer Call Decks/<shop>/`):
 
 1. Look through the deck (shop name, logo, email, bundle outline). If something is wrong, say so and don't export it.
 2. File › Export… › File Format: PDF; leave the name and folder as suggested; Export.
@@ -77,9 +77,9 @@ When the user says the PDFs are done, run `$PY $CCD pdfs --spec <spec>`. For eac
 - finds the exported PDF and gives it the standard name `7S_CS_<Shop>_<Carrier>_v<N>.pdf` (the Export dialog sometimes names it `….pptx.pdf`);
 - checks the page count against the visible slides. More pages means the hidden slides got in (Print instead of Export, or "Include hidden slides" ticked): ask the user to export that deck again;
 - notes a file over 8 MB (probably not File › Export);
-- renders the title, bundles and layers pages from the PDF (`pdf_slideN.png`, printed as "look at:"). Look at these: they are what the client will see. The build previews come from macOS Quick Look, which misdraws grouped shapes (the Mondial Relay template shows no boxes there); the PDF pages are the final word.
+- renders the title, bundles and layers pages from the PDF (`pdf_slideN.png`, printed as "look at:"). Look at these: they are what the client will see. On a Mac the build previews come from Quick Look, which misdraws grouped shapes (the Mondial Relay template shows no boxes there); on Windows they come from PowerPoint itself. Either way the PDF pages are the final word.
 
-Go on only when every line says OK. Fallback, if the user can't export by hand: `$PY $CCD export --spec <spec>` makes the PDFs through PowerPoint automatically, without hidden slides but at print size (~14 MB). The first time, PowerPoint asks for access to the staging folder (Grant).
+Go on only when every line says OK. Fallback, if the user can't export by hand: `$PY $CCD export --spec <spec>` makes the PDFs through PowerPoint automatically, without hidden slides but at print size (~14 MB). On a Mac, the first time, PowerPoint asks for access to the staging folder (Grant).
 
 ## 6. Publish to Drive
 
@@ -88,6 +88,8 @@ Go on only when every line says OK. Fallback, if the user can't export by hand: 
 ## 7. Links for the user
 
 Drive for desktop needs a minute or two to upload. Then run `$PY $CCD links --spec <spec>`. It reads each file's Drive id from Drive for desktop (no search, no guessing) and prints one table, every carrier from the page in order, with the PowerPoint, the PDF and the Drive folder as links, and a "not built" row for carriers without a deck. It also saves `links.md` and `links.html` in the staging folder. If it says files are still uploading (exit code 3), wait a minute and run it again.
+
+**Windows:** Drive for desktop doesn't expose Drive ids there, so `links` stops with exit code 4 and lists the folders and files it needs, also written to `drive_ids.json` in the staging folder. Look each one up with the Google Drive connector (search by exact name, check the parent is the right carrier and shop folder; never guess between two hits), write the ids into that file and run `$PY $CCD links --spec <spec> --ids <staging>/drive_ids.json`. A file the connector can't find yet is still uploading: wait a minute.
 
 Paste the table into your answer as it is, and point the user to `links.html` (opens in the browser, easy to forward to the team). Never write a link yourself: a file the command lists as uploading gets "uploading, check again in a minute".
 

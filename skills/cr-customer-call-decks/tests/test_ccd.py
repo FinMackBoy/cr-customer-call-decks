@@ -346,5 +346,102 @@ class LinksTest(unittest.TestCase):
         self.assertIsNone(ccd.drive_id(Path(__file__)))
 
 
+class WindowsTest(CcdTest):
+    """The Windows code paths, run on any system with the platform switched and PowerShell mocked."""
+
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+        self.mock = mock
+        for name, val in (("IS_WIN", True), ("IS_MAC", False)):
+            p = mock.patch.object(ccd, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_drive_root_on_drive_letter(self):
+        phd = self.d / "My Drive" / "Parcel Help Desk"
+        phd.mkdir(parents=True)
+        with self.mock.patch.object(ccd, "drive_bases", return_value=[str(self.d / "nope"), str(self.d)]), \
+                self.mock.patch.dict("os.environ", {}, clear=False):
+            import os
+            os.environ.pop("CCD_PARCEL_HELP_DESK", None)
+            self.assertEqual(ccd.drive_root(), phd)
+
+    def test_drive_bases_lists_g_first(self):
+        self.assertEqual(ccd.drive_bases()[0], "G:\\")
+
+    def test_powerpoint_ps_passes_paths_in_env(self):
+        with self.mock.patch.object(ccd.subprocess, "run") as run:
+            ccd.powerpoint_ps("pdf", Path("C:/a b/ä.pptx"), Path("C:/a b/ä.pdf"), timeout=5)
+        cmd, kw = run.call_args.args[0], run.call_args.kwargs
+        self.assertEqual(cmd[0], "powershell")
+        self.assertIn("SaveAs($env:CCD_OUT, 32)", cmd[-1])
+        self.assertIn("if (-not $running) { $app.Quit() }", cmd[-1])
+        self.assertTrue(kw["env"]["CCD_IN"].endswith("ä.pptx"))
+        self.assertNotIn("ä", cmd[-1])  # no path inside the script text
+
+    def test_preview_uses_powerpoint_with_slide_aspect(self):
+        out = self.d / "preview_slide1.png"
+
+        def fake(kind, src, made, w, h, timeout):
+            self.assertEqual(kind, "slide")
+            self.assertEqual((w, h), (900, 675))  # 4:3 fixture
+            Image.new("RGB", (w, h)).save(made, format="PNG")
+
+        with self.mock.patch.object(ccd, "powerpoint_ps", side_effect=fake):
+            self.assertEqual(ccd.preview(self.src, 1, out), out)
+        self.assertTrue(out.exists())
+
+    def test_svg_logo_goes_through_powerpoint(self):
+        svg = self.d / "logo.svg"
+        svg.write_text('<svg xmlns="http://www.w3.org/2000/svg"/>', encoding="utf-8")
+
+        def fake(kind, src, png, w, timeout):
+            self.assertEqual(kind, "logo")
+            Image.new("RGB", (w, 400), "white").save(png)
+
+        with self.mock.patch.object(ccd, "powerpoint_ps", side_effect=fake):
+            self.assertTrue(ccd.render_vector_logo(svg, self.d).exists())
+
+    def test_pdf_logo_and_pages_without_powerpoint(self):
+        from pypdf import PdfWriter
+        pdf = self.d / "logo.pdf"
+        w = PdfWriter()
+        w.add_blank_page(width=200, height=50)
+        with open(pdf, "wb") as fh:
+            w.write(fh)
+        with self.mock.patch.object(ccd, "powerpoint_ps", side_effect=AssertionError("not needed")):
+            png = ccd.render_vector_logo(pdf, self.d)
+        with Image.open(png) as im:
+            self.assertEqual(im.width, 1600)
+        self.assertEqual(ccd.pdf_pages(pdf), 1)
+
+    def test_links_need_ids_then_use_them(self):
+        rows = [{"carrier": "bpost", "country": "BE", "problem": None,
+                 "folder": {"name": "BE-BPost/Newshop", "url": None},
+                 "files": [{"name": "x.pptx", "kind": "PPT", "key": "BE-BPost/Newshop/x.pptx", "url": None}]}]
+        self.assertEqual(ccd.missing_ids(rows), ["BE-BPost/Newshop", "BE-BPost/Newshop/x.pptx"])
+        self.assertIsNone(ccd.valid_id("not an id"))
+        self.assertEqual(ccd.valid_id(" " + "A" * 33 + " "), "A" * 33)
+
+    def test_collect_links_with_connector_ids(self):
+        tdir = self.d / "BE-BPost" / "Newshop"
+        tdir.mkdir(parents=True)
+        (tdir / "7S_CS_Newshop_BPost_v9.pptx").write_bytes(b"x")
+        plan = ccd.Plan(carrier="bpost", country="BE", folder="BE-BPost", target_dir=str(tdir))
+        ids = {"BE-BPost/Newshop": "F" * 33, "BE-BPost/Newshop/7S_CS_Newshop_BPost_v9.pptx": "A" * 33}
+        with self.mock.patch.object(ccd, "make_plan", return_value=[plan]):
+            rows = ccd.collect_links({"shop": "Newshop"}, ids)
+        self.assertEqual(rows[0]["folder"]["url"], ccd.folder_link("F" * 33))
+        self.assertEqual(rows[0]["files"][0]["url"], ccd.file_link("A" * 33))
+        self.assertEqual(ccd.missing_ids(rows), [])
+
+    def test_spec_with_umlauts_is_utf8(self):
+        f = self.d / "spec.json"
+        f.write_bytes(json.dumps({"shop": "Süßwaren", "bundle": "starter", "carriers": [{"carrier": "bpost"}]},
+                                 ensure_ascii=False).encode("utf-8"))
+        self.assertEqual(ccd.load_spec(str(f))["shop"], "Süßwaren")
+
+
 if __name__ == "__main__":
     unittest.main()

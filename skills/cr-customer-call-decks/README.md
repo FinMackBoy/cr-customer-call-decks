@@ -21,7 +21,8 @@ Claude then works through these steps and stops twice for you (marked **You**):
    It then runs automatic checks and looks at the changed slides.
 3. **You: check and export (about 30 seconds per deck).** Claude opens every deck in PowerPoint for you. In each one:
    1. look through it (shop name, logo, email, bundle outline). If anything is wrong, tell Claude instead of exporting;
-   2. **File › Export… › File Format: PDF**, keep the suggested name and folder, **Export**;
+   2. Mac: **File › Export… › File Format: PDF**, keep the suggested name and folder, **Export**.
+      Windows: **File › Export › Create PDF/XPS Document › Create PDF/XPS**, keep the suggested name and folder, **Publish**;
    3. close the deck (no need to save);
    4. when all are done, tell Claude **"PDFs done"**.
 
@@ -39,8 +40,12 @@ Example of the final list:
 
 ## Before the first run (once, about 5 minutes)
 
+Works on Mac and Windows.
+
+
 - Google Drive for desktop, signed in, with a shortcut to *Parcel Help Desk* in My Drive.
 - Microsoft PowerPoint.
+- Windows only: Python 3.9 or newer (python.org).
 - The Atlassian and Google Drive connectors on in Claude.
 
 Step-by-step: `references/setup.md`. To check everything, ask Claude to "run the call decks doctor".
